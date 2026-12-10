@@ -1,12 +1,12 @@
 [package]
 name = "chikvdf"
-version = "1.2.3"
+version = "1.2.4"
 edition = "2021"
 license = "Apache-2.0"
 description = "Bindings to the chikvdf C++ library."
 authors = ["Brandon Haggstrom <b.haggstrom@chiknetwork.com>"]
-homepage = "https://github.com/Chik-Network/chikvdf"
 repository = "https://github.com/Chik-Network/chikvdf"
+include = ["build.rs", "wrapper.h", "src/**", "cpp/**", "gmp-win64/**", "Cargo.toml"]
 
 [dependencies]
 link-cplusplus = "1.0.12"

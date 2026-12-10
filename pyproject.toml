@@ -19,7 +19,10 @@ yum -y install epel-release \
 && echo "epel-release installed" \
 && yum -y install boost-devel lzip \
 && echo "boost-devel and lzip installed" \
-&& curl -L https://mirrors.kernel.org/gnu/gmp/gmp-6.3.0.tar.lz | tar x --lzip \
+&& curl -L https://download.chiknetwork.com/vdf/gmp-6.3.0.tar.lz -o gmp-6.3.0.tar.lz \
+&& echo "be5c908a7a836c3a9bd9d62aa58563c5e9e7fef94c43a7f42dbc35bb6d02733c  gmp-6.3.0.tar.lz" | sha256sum -c - \
+&& tar x --lzip -f gmp-6.3.0.tar.lz \
+&& rm gmp-6.3.0.tar.lz \
 && cd gmp-6.3.0 \
 && patch < ../src/lib/gmp-6.3.0.diff  \
 && ./configure --enable-fat --enable-cxx \
@@ -66,6 +69,12 @@ build-verbosity = 0
 before-all = "bash scripts/get-mpir-gc-x64.sh"
 environment = {BUILD_VDF_CLIENT="N"}
 before-build = "pip install delvewheel"
+test-command = """
+mv {project}/chikvdf {project}/DO_NOT_IMPORT && \
+pytest -v {project}/tests && \
+python {project}/tools/vdf_bench.py discr 50 && \
+python {project}/tools/vdf_bench.py prove 100000
+"""
 repair-wheel-command = """
 delvewheel repair -v -w {dest_dir} {wheel} \
 --no-mangle-all \

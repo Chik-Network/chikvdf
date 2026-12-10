@@ -34,7 +34,6 @@ class HookCommand(Command):
 
     def finalize_options(self):
         self.set_undefined_options("build", ("build_scripts", "build_dir"))
-        self.set_undefined_options("install", ("install_platlib", "install_dir"))
 
     def run(self):
         for _ in self.hooks:
@@ -47,6 +46,13 @@ class build_hook(HookCommand):
 
 class install_hook(HookCommand):
     hooks = INSTALL_HOOKS
+
+    def run(self):
+        # finalize_options also runs while generating egg-info/sdist metadata,
+        # where instantiating the deprecated install command warns (setuptools
+        # "setup.py install is deprecated"). Resolve it only when running.
+        self.set_undefined_options("install", ("install_platlib", "install_dir"))
+        super().run()
 
 
 ############################################
@@ -119,11 +125,14 @@ class CMakeBuild(build_ext):
 
         if platform.system() == "Windows":
             cmake_args += [
-                "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_{}={}".format(cfg.upper(), extdir)
+                "-G", "Ninja",
+                "-DCMAKE_C_COMPILER=clang-cl",
+                "-DCMAKE_CXX_COMPILER=clang-cl",
+                "-DCMAKE_ASM_COMPILER=clang-cl",
+                "-DCMAKE_BUILD_TYPE=" + cfg,
+                "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_{}={}".format(cfg.upper(), extdir),
             ]
-            if sys.maxsize > 2**32:
-                cmake_args += ["-A", "x64"]
-            build_args += ["--", "/m"]
+            build_args += ["--parallel"]
         else:
             cmake_args += ["-DCMAKE_BUILD_TYPE=" + cfg]
             build_args += ["--", "-j", "6"]

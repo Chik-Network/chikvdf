@@ -8,12 +8,14 @@
 #endif
 
 #include "Reducer.h"
+#include "gmp_scalar.h"
 #include <gmpxx.h>
 
 //#include <cstdint>
 //#include "include.h"
 
 #include <atomic>
+#include <span>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -68,12 +70,13 @@ public:
         mpz_init_set_ui(impl, i);
     }
 
-    explicit inline integer(int64 i) {
-        mpz_init_set_si(impl, i);
-    }
-
-    explicit inline integer(uint64_t i) {
-        mpz_init_set_ui(impl, i);
+    template<class T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+    explicit inline integer(T i) {
+        if constexpr (std::is_signed_v<T>) {
+            mpz_init_set_si(impl, chikvdf::checked_gmp_scalar<chikvdf::gmp_signed_scalar>(i));
+        } else {
+            mpz_init_set_ui(impl, chikvdf::checked_gmp_scalar<chikvdf::gmp_unsigned_scalar>(i));
+        }
     }
 
     explicit integer(const string& s);
@@ -100,7 +103,15 @@ public:
         return *this;
     }
 
-    integer& operator=(int64 i);
+    template<class T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+    integer& operator=(T i) {
+        if constexpr (std::is_signed_v<T>) {
+            mpz_set_si(impl, chikvdf::checked_gmp_scalar<chikvdf::gmp_signed_scalar>(i));
+        } else {
+            mpz_set_ui(impl, chikvdf::checked_gmp_scalar<chikvdf::gmp_unsigned_scalar>(i));
+        }
+        return *this;
+    }
 
     integer& operator=(const string& s);
 
@@ -175,7 +186,7 @@ public:
 };
 
 integer root(const integer& t, int n);
-integer CreateDiscriminant(std::vector<uint8_t>& seed, int length = 1024);
+integer CreateDiscriminant(std::span<const uint8_t> seed, int length = 1024);
 
 struct form {
     integer a;

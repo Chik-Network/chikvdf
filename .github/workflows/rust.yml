@@ -19,7 +19,40 @@ permissions:
   contents: read
 
 jobs:
+  # Private pushes that only mirror public main skip the build, and Dependabot pull requests
+  # on a private repo skip it too. On a public repo this job is skipped and the rest of the
+  # workflow is unchanged.
+  public-sync:
+    name: "private only: public sync"
+    if: github.repository_owner == 'Chik-Network' && github.event.repository.visibility == 'private' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          # The fetch of public main below needs no token, so none is left in the git config
+          persist-credentials: false
+
+      - name: Skip when the tree matches public main
+        id: check
+        run: |
+          git fetch --depth=1 https://github.com/Chik-Network/chikvdf.git +refs/heads/main:refs/remotes/public/main
+          if [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse 'public/main^{tree}')" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Tree matches public main; skipping the build."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
   fuzz_targets:
+    needs: public-sync
+    if: |
+      !cancelled() &&
+      (needs.public-sync.result == 'skipped' || needs.public-sync.result == 'failure' || needs.public-sync.outputs.skip != 'true') &&
+      !(github.event.repository.visibility == 'private' && github.event.pull_request.user.login == 'dependabot[bot]')
     name: Run fuzzers (${{ matrix.target }})
     runs-on: ubuntu-latest
     env:
@@ -61,6 +94,11 @@ jobs:
           cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=600
 
   lint:
+    needs: public-sync
+    if: |
+      !cancelled() &&
+      (needs.public-sync.result == 'skipped' || needs.public-sync.result == 'failure' || needs.public-sync.outputs.skip != 'true') &&
+      !(github.event.repository.visibility == 'private' && github.event.pull_request.user.login == 'dependabot[bot]')
     name: Lint
     runs-on: ubuntu-latest
     steps:
@@ -78,6 +116,11 @@ jobs:
         run: cargo clippy
 
   test:
+    needs: public-sync
+    if: |
+      !cancelled() &&
+      (needs.public-sync.result == 'skipped' || needs.public-sync.result == 'failure' || needs.public-sync.outputs.skip != 'true') &&
+      !(github.event.repository.visibility == 'private' && github.event.pull_request.user.login == 'dependabot[bot]')
     name: Test (${{ matrix.os.name }} ${{ matrix.arch.name }})
     runs-on: ${{ matrix.os.runs-on[matrix.arch.matrix] }}
 
@@ -143,20 +186,55 @@ jobs:
           command -v cmake
           cmake --version
 
-      - name: Install MPIR on Windows
+      - name: Install LLVM 22 and Ninja on Windows
         if: matrix.os.name == 'Windows'
+        shell: pwsh
         run: |
-          bash scripts/get-mpir-gc-x64.sh
-          if ($LASTEXITCODE -ne 0) { throw "get-mpir-gc-x64.sh failed with exit code $LASTEXITCODE" }
-          "$(Get-Location)/mpir_gc_x64" | Out-File -Append -FilePath $env:GITHUB_PATH
+          ./scripts/setup-windows-clang.ps1
 
-      # bindgen parses the MSVC STL through libclang, and MSVC 14.52 (Visual
-      # Studio 18, now the default on windows-latest) refuses any Clang older
-      # than 22 with "error STL1000". The shared action selects or installs a
-      # matching LLVM and exports LIBCLANG_PATH for bindgen.
-      - name: Ensure a modern LLVM toolchain (Windows)
+      - name: Set up Windows SDK and CRT for clang-cl
         if: matrix.os.name == 'Windows'
-        uses: ./.github/actions/ensure-modern-clang
+        uses: step-security/msvc-dev-cmd@v1.13.1
+        with:
+          arch: x64
+          # Keep the SDK and CRT toolset consistent with the client build.
+          toolset: '14.44'
+
+      - name: Cache MinGW GMP on Windows
+        if: matrix.os.name == 'Windows'
+        id: gmp-cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/chikvdf-gmp
+          key: ${{ runner.os }}-${{ runner.arch }}-mingw-gmp-${{ hashFiles('scripts/build-windows-mingw-gmp.sh', 'scripts/gmp-6.3.0-fat-isa.patch') }}
+
+      - name: Set up MSYS2 on Windows
+        if: matrix.os.name == 'Windows' && steps.gmp-cache.outputs.cache-hit != 'true'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          release: false
+          update: true
+          install: >-
+            msys/m4
+            msys/lzip
+            msys/patch
+            base-devel
+            mingw-w64-x86_64-toolchain
+
+      - name: Build MinGW GMP on Windows
+        if: matrix.os.name == 'Windows' && steps.gmp-cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: bash scripts/build-windows-mingw-gmp.sh "$RUNNER_TEMP/chikvdf-gmp"
+
+      - name: Configure MinGW GMP on Windows
+        if: matrix.os.name == 'Windows'
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'chikvdf-gmp'
+          "CHIKVDF_GMP_PREFIX=$prefix" >> $env:GITHUB_ENV
+          "MINGW_LIBMINGWEX=$prefix/lib/libmingwex.a" >> $env:GITHUB_ENV
+          "MINGW_LIBGCC=$prefix/lib/libgcc.a" >> $env:GITHUB_ENV
 
       - name: Install libclang-dev on Linux
         if: matrix.os.name == 'Ubuntu'
@@ -168,8 +246,37 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Tests
-        run: cargo test && cargo test --release
+      - name: Pin the MSVC linker on Windows
+        if: matrix.os.name == 'Windows'
+        shell: pwsh
+        run: |
+          # Git Bash prepends its Unix tools to PATH, including a different
+          # link.exe. Use the linker from the selected MSVC toolset explicitly.
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          if (-not (Test-Path -LiteralPath $linker)) {
+            throw "MSVC linker not found: $linker"
+          }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
+
+      - name: Tests and proof regressions
+        run: cargo test --workspace && cargo test --workspace --release
+
+      - name: Benchmark vdf_bench discr/prove
+        if: (matrix.os.matrix == 'ubuntu' && matrix.arch.matrix == 'intel') || matrix.os.matrix == 'windows'
+        shell: bash
+        run: |
+          echo "Benchmarking Rust bindings discr 50"
+          cargo run --quiet --release -p chikvdf-tools --bin vdf_bench -- discr 50
+          echo "Benchmarking Rust bindings prove 100000"
+          cargo run --quiet --release -p chikvdf-tools --bin vdf_bench -- prove 100000
+
+      - name: Upload bundled Windows GMP
+        if: matrix.os.name == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-crate-windows-gmp
+          path: ${{ runner.temp }}/chikvdf-gmp
+          if-no-files-found: error
 
   build_crate:
     name: Build crate
@@ -184,14 +291,21 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build
-        run: cargo build --release
+      - name: Build Rust crate
+        run: cargo build --release -p chikvdf
+
+      - name: Build Rust tools
+        run: cargo build --release -p chikvdf-tools --bins
 
       - name: Prepare for publish
         run: |
           cp -r src rust_bindings/cpp
-          bash scripts/get-mpir-gc-x64.sh
-          mv mpir_gc_x64 rust_bindings/mpir_gc_x64
+
+      - name: Download bundled Windows GMP
+        uses: actions/download-artifact@v8
+        with:
+          name: rust-crate-windows-gmp
+          path: rust_bindings/gmp-win64
 
       - name: Publish to crates.io (dry run)
         # We use `--allow-dirty` because the `cpp` folder is copied into the working directory.

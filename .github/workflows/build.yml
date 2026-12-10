@@ -114,6 +114,7 @@ jobs:
     - name: Build and test (Linux)
       if: matrix.os.matrix == 'ubuntu'
       env:
+        PIPX_HOME: ${{ runner.temp }}/pipx
         CIBW_BUILD: ${{ matrix.python.cibw-build }}
         CIBW_MANYLINUX_AARCH64_IMAGE: ${{ matrix.python.manylinux }}
         CIBW_MANYLINUX_X86_64_IMAGE: ${{ matrix.python.manylinux }}
@@ -124,11 +125,26 @@ jobs:
     - name: Build and test (macOS)
       if: matrix.os.matrix == 'macos'
       env:
+        PIPX_HOME: ${{ runner.temp }}/pipx
         CIBW_BUILD: ${{ matrix.python.cibw-build }}
         CIBW_ARCHS_MACOS: ${{ matrix.os.cibw-archs-macos[matrix.arch.matrix] }}
         CIBW_ENABLE: cpython-prerelease
       run:
         pipx run --spec=${{ matrix.python.cibuildwheel }} cibuildwheel --output-dir dist 2>&1
+
+    - name: Install LLVM 22 and Ninja on Windows
+      if: matrix.os.matrix == 'windows'
+      shell: pwsh
+      run: |
+        ./scripts/setup-windows-clang.ps1
+
+    - name: Set up Windows SDK and CRT for clang-cl
+      if: matrix.os.matrix == 'windows'
+      uses: step-security/msvc-dev-cmd@v1.13.1
+      with:
+        arch: x64
+        # Keep the SDK and CRT toolset consistent with the client build.
+        toolset: '14.44'
 
     - name: Build and test (Windows)
       if: matrix.os.matrix == 'windows'

@@ -294,8 +294,15 @@ void SessionTwoWeso(tcp::socket& sock) {
                     PrintInfo("Duplicate iteration " + to_string(iters) + "... Ignoring.");
                     continue;
                 }
-                if (iters >= kMaxProcessesAllowed - 500000) {
-                    PrintInfo("Too big iter... ignoring");
+                if (!TwoWesoItersSupported(iters)) {
+                    PrintInfo("Iteration " + to_string(iters) + " exceeds the 2-weso session limit; ignoring.");
+                    continue;
+                }
+                // stop_vector is indexed by threads.size() and threads is never
+                // reduced, so at most sizeof(stop_vector) / sizeof(stop_vector[0])
+                // requests can be accepted in one session.
+                if (threads.size() >= sizeof(stop_vector) / sizeof(stop_vector[0])) {
+                    PrintInfo("Too many iterations in this session... ignoring");
                     continue;
                 }
                 if (threads.size() < kMaxProcessesAllowed || iters < min_iter) {

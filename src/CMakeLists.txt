@@ -10,7 +10,7 @@ option(GENERATE_ASM_TRACKING_DATA "Emit asm tracking instrumentation data from c
 option(HARDENING "Enable hardening" OFF)
 option(REQUIRE_MPIRXX "Require mpirxx/gmpxx C++ wrapper library on Windows" OFF)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
@@ -72,31 +72,17 @@ endif()
 if(WIN32)
   add_compile_definitions(CHIK_WINDOWS NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0601)
 
-  # Single source of truth for Windows 128-bit integer backend (see include.h).
-  set(CHIKVDF_USE_UINT128_T_FALLBACK 1)
-
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    include(CheckCXXSourceCompiles)
-    check_cxx_source_compiles("
-      int main() {
-        unsigned __int128 x = 0;
-        (void)x;
-        return 0;
-      }
-    " CHIKVDF_WINDOWS_NATIVE_UINT128)
-    if(CHIKVDF_WINDOWS_NATIVE_UINT128)
-      set(CHIKVDF_USE_UINT128_T_FALLBACK 0)
+  if(CHIKVDF_GMP_PREFIX)
+    find_path(GMP_INCLUDES NAMES gmp.h PATHS "${CHIKVDF_GMP_PREFIX}/include" NO_DEFAULT_PATH)
+    find_library(GMP_LIBRARIES NAMES gmp PATHS "${CHIKVDF_GMP_PREFIX}/lib" NO_DEFAULT_PATH)
+    if(NOT GMP_INCLUDES OR NOT GMP_LIBRARIES)
+      message(FATAL_ERROR "GMP not found under CHIKVDF_GMP_PREFIX=${CHIKVDF_GMP_PREFIX}")
     endif()
-  endif()
-
-  add_compile_definitions(CHIKVDF_USE_UINT128_T_FALLBACK=${CHIKVDF_USE_UINT128_T_FALLBACK})
-
-  if(CHIKVDF_USE_UINT128_T_FALLBACK)
-    message(STATUS "Windows 128-bit integers: uint128_t fallback")
+    include_directories(${INCLUDE_DIRECTORIES} ${CMAKE_CURRENT_SOURCE_DIR} ${GMP_INCLUDES})
+    link_libraries(${GMP_LIBRARIES})
+    set(GMPXX_LIBRARIES "")
+    message(STATUS "GMP library found at ${GMP_LIBRARIES}")
   else()
-    message(STATUS "Windows 128-bit integers: native unsigned __int128")
-  endif()
-
   set(MPIR_LIBRARY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../mpir_gc_x64")
   set(MPIR_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../mpir_gc_x64")
   include_directories(
@@ -131,6 +117,7 @@ if(WIN32)
   endif()
 
   list(APPEND CMAKE_PREFIX_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../mpir_gc_x64")
+  endif()
 else()
   find_package(GMP REQUIRED)
   find_package(GMPXX REQUIRED)
@@ -159,13 +146,6 @@ endif()
 set(VDF_COMMON_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/refcode/lzcnt.c
 )
-if(WIN32)
-  if(CHIKVDF_USE_UINT128_T_FALLBACK)
-    list(APPEND VDF_COMMON_SOURCES
-      ${CMAKE_CURRENT_SOURCE_DIR}/uint128_t/uint128_t.cpp
-    )
-  endif()
-endif()
 
 set(VDF_ASM_SOURCES)
 if(ENABLE_GNU_ASM AND (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i[3-6]86)$"))
@@ -189,6 +169,14 @@ if(ENABLE_GNU_ASM AND (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i[3-6]86)$
     target_compile_definitions(compile_asm PRIVATE CHIKOSX)
   endif()
   target_link_libraries(compile_asm PRIVATE ${GMP_LIBRARIES} ${GMPXX_LIBRARIES} Threads::Threads)
+  if(WIN32 AND CHIKVDF_MINGW_LIBMINGWEX AND CHIKVDF_MINGW_LIBGCC)
+    # Rust's Windows GMP archive is built by MinGW and needs its runtime when
+    # this MSVC/ClangCL build-time generator links against it.
+    target_link_libraries(compile_asm PRIVATE
+      "${CHIKVDF_MINGW_LIBMINGWEX}"
+      "${CHIKVDF_MINGW_LIBGCC}"
+    )
+  endif()
   if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     execute_process(
       COMMAND ${CMAKE_CXX_COMPILER} --print-resource-dir
@@ -308,7 +296,7 @@ if(NEED_BOOST_HEADERS)
       set(HAVE_BOOST_HEADERS TRUE)
     endif()
   else()
-    find_package(Boost REQUIRED)
+    find_package(Boost CONFIG REQUIRED)
     set(HAVE_BOOST_HEADERS TRUE)
   endif()
 endif()
@@ -318,7 +306,7 @@ function(vdf_add_boost_includes target_name)
     if(WIN32)
       target_include_directories(${target_name} PRIVATE ${BOOST_INCLUDE_DIR})
     else()
-      target_include_directories(${target_name} PRIVATE ${Boost_INCLUDE_DIRS})
+      target_link_libraries(${target_name} PRIVATE Boost::headers)
     endif()
   endif()
 endfunction()
@@ -392,6 +380,9 @@ if(BUILD_VDF_TESTS)
     googletest
     GIT_REPOSITORY https://github.com/google/googletest.git
     GIT_TAG        v1.14.0
+    PATCH_COMMAND ${CMAKE_COMMAND}
+      -DGOOGLETEST_SOURCE_DIR=<SOURCE_DIR>
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/PatchGoogleTest.cmake
   )
   FetchContent_MakeAvailable(googletest)
 
@@ -652,8 +643,12 @@ if(BUILD_CHIKVDFC)
           ${CMAKE_CURRENT_SOURCE_DIR}/c_bindings/c_wrapper.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/refcode/lzcnt.c
   )
+  target_compile_definitions(chikvdfc_shared PRIVATE ${VDF_COMMON_DEFINITIONS})
+  target_compile_definitions(chikvdfc_static PRIVATE ${VDF_COMMON_DEFINITIONS})
   target_link_libraries(chikvdfc_shared ${GMP_LIBRARIES} ${GMPXX_LIBRARIES})
   target_link_libraries(chikvdfc_static ${GMP_LIBRARIES} ${GMPXX_LIBRARIES})
+  vdf_add_windows_clang_opts(chikvdfc_shared)
+  vdf_add_windows_clang_opts(chikvdfc_static)
 
     if (HARDENING)
         target_compile_definitions(chikvdfc_shared PRIVATE "_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG")
@@ -664,6 +659,7 @@ if(BUILD_CHIKVDFC)
           OUTPUT_NAME chikvdfc
           LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib/shared$<0:>"
           RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib/shared$<0:>"
+          ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib/shared$<0:>"
   )
 
   set_target_properties(chikvdfc_static PROPERTIES
