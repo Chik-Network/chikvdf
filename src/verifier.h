@@ -22,14 +22,18 @@ inline bool IsDiscriminantInRange(const integer& D)
     return d_bits > 0 && static_cast<uint64_t>(d_bits) <= static_cast<uint64_t>(BQFC_MAX_D_BITS);
 }
 
+// proof^B * x^(2^iters mod B), normalized. Equals y when the proof is valid.
+inline form WesolowskiCheckValue(integer& D, const form& x, const form& proof, integer B, uint64_t iters, PulmarkReducer& reducer)
+{
+    integer L = root(-D, 4);
+    integer r = FastPow(2, iters, B);
+    return FastPowFormNucompPair(proof, B, x, r, D, L, reducer);
+}
+
 int VerifyWesoSegment(integer &D, form x, form proof, integer &B, uint64_t iters, form &out_y)
 {
     PulmarkReducer reducer;
-    integer L = root(-D, 4);
-    integer r = FastPow(2, iters, B);
-    form f1 = FastPowFormNucomp(proof, D, B, L, reducer);
-    form f2 = FastPowFormNucomp(x, D, r, L, reducer);
-    out_y = f1 * f2;
+    out_y = WesolowskiCheckValue(D, x, proof, B, iters, reducer);
 
     return B == GetB(D, x, out_y) ? 0 : -1;
 }
@@ -37,19 +41,36 @@ int VerifyWesoSegment(integer &D, form x, form proof, integer &B, uint64_t iters
 void VerifyWesolowskiProof(integer &D, form x, form y, form proof, uint64_t iters, bool &is_valid)
 {
     PulmarkReducer reducer;
-    integer L = root(-D, 4);
     integer B = GetB(D, x, y);
-    integer r = FastPow(2, iters, B);
-    form f1 = FastPowFormNucomp(proof, D, B, L, reducer);
-    form f2 = FastPowFormNucomp(x, D, r, L, reducer);
-    if (f1 * f2 == y)
-    {
-        is_valid = true;
+    is_valid = WesolowskiCheckValue(D, x, proof, B, iters, reducer) == y;
+}
+
+bool CheckProofOfTimeNWesolowskiCommon(integer& D, form& x, const uint8_t* proof_blob, size_t proof_blob_len, uint64_t& iterations, size_t last_segment, bool skip_check = false) {
+    const size_t form_size = BQFC_FORM_SIZE;
+    const size_t segment_len = 8 + B_bytes + form_size;
+    if (proof_blob == nullptr) return false;
+    if (proof_blob_len < last_segment) return false;
+    if ((proof_blob_len - last_segment) % segment_len != 0)
+        return false;
+    size_t i = proof_blob_len;
+    PulmarkReducer reducer;
+
+    while (i > last_segment) {
+        i -= segment_len;
+        uint64_t segment_iters = BytesToInt64(&proof_blob[i]);
+        form proof = DeserializeForm(D, &proof_blob[i + 8 + B_bytes], form_size);
+        integer B(&proof_blob[i + 8], B_bytes);
+        form xnew = WesolowskiCheckValue(D, x, proof, B, segment_iters, reducer);
+        if (!skip_check && B != GetB(D, x, xnew))
+            return false;
+
+        x = xnew;
+        if (segment_iters > iterations) {
+            return false;
+        }
+        iterations -= segment_iters;
     }
-    else
-    {
-        is_valid = false;
-    }
+    return true;
 }
 
 bool CheckProofOfTimeNWesolowski(integer D, const uint8_t* x_s, const uint8_t* proof_blob, size_t proof_blob_len, uint64_t iterations, uint64 disc_size_bits, uint64_t depth)
@@ -70,26 +91,11 @@ bool CheckProofOfTimeNWesolowski(integer D, const uint8_t* x_s, const uint8_t* p
     if (x_s == nullptr || proof_blob == nullptr)
         return false;
 
-    // Walk segments from the end without unsigned underflow.
-    size_t i = proof_blob_len;
     form x = DeserializeForm(D, x_s, form_size);
+    if (!CheckProofOfTimeNWesolowskiCommon(D, x, proof_blob, proof_blob_len, iterations, base_len))
+        return false;
 
     bool is_valid = false;
-    while (i > base_len) {
-        i -= segment_len;
-        uint64_t segment_iters = BytesToInt64(&proof_blob[i]);
-        form proof = DeserializeForm(D, &proof_blob[i + 8 + B_bytes], form_size);
-        integer B(&proof_blob[i + 8], B_bytes);
-        form xnew;
-        if (VerifyWesoSegment(D, x, proof, B, segment_iters, xnew))
-            return false;
-
-        x = xnew;
-        if (segment_iters > iterations) {
-            return false;
-        }
-        iterations -= segment_iters;
-    }
 
     // Final forms are guaranteed to be in-bounds
     VerifyWesolowskiProof(D, x,
@@ -98,42 +104,6 @@ bool CheckProofOfTimeNWesolowski(integer D, const uint8_t* x_s, const uint8_t* p
         iterations, is_valid);
 
     return is_valid;
-}
-
-bool CheckProofOfTimeNWesolowskiCommon(integer& D, form& x, const uint8_t* proof_blob, size_t proof_blob_len, uint64_t& iterations, size_t last_segment, bool skip_check = false) {
-    const size_t form_size = BQFC_FORM_SIZE;
-    const size_t segment_len = 8 + B_bytes + form_size;
-    if (proof_blob == nullptr) return false;
-    if (proof_blob_len < last_segment) return false;
-    if ((proof_blob_len - last_segment) % segment_len != 0)
-        return false;
-    size_t i = proof_blob_len;
-    PulmarkReducer reducer;
-
-    while (i > last_segment) {
-        i -= segment_len;
-        uint64_t segment_iters = BytesToInt64(&proof_blob[i]);
-        form proof = DeserializeForm(D, &proof_blob[i + 8 + B_bytes], form_size);
-        integer B(&proof_blob[i + 8], B_bytes);
-        form xnew;
-        if (!skip_check) {
-            if (VerifyWesoSegment(D, x, proof, B, segment_iters, xnew))
-                return false;
-        } else {
-            integer L = root(-D, 4);
-            integer r = FastPow(2, segment_iters, B);
-            form f1 = FastPowFormNucomp(proof, D, B, L, reducer);
-            form f2 = FastPowFormNucomp(x, D, r, L, reducer);
-            xnew = f1 * f2;
-        }
-
-        x = xnew;
-        if (segment_iters > iterations) {
-            return false;
-        }
-        iterations -= segment_iters;
-    }
-    return true;
 }
 
 std::pair<bool, std::vector<uint8_t>> CheckProofOfTimeNWesolowskiWithB(integer D, integer B, const uint8_t* x_s, const uint8_t* proof_blob, size_t proof_blob_len, uint64_t iterations, uint64_t depth) {
