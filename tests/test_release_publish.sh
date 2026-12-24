@@ -637,11 +637,31 @@ assert_ci_build_targets() {
   done
 }
 
+# Git on Windows records new files as 100644 even after chmod +x (core.filemode
+# is off), and a script a workflow runs directly then fails on Linux/macOS
+# runners with exit code 126 (Permission denied). Every shell script under
+# scripts/ is either run directly or is one of the two sourced libraries, so pin
+# the executable bit in the git index.
+# shellcheck disable=SC2016
+assert_script_exec_bits() {
+  local mode path
+  while read -r mode path; do
+    case "$path" in
+      scripts/macos-bundle-tools.sh|scripts/macos-install-names.sh) continue ;;
+    esac
+    if [ "$mode" != "100755" ]; then
+      fail "$path is $mode in the git index; workflows execute it directly and need 100755"
+    fi
+  done < <(git -C "$root" ls-files -s scripts/ | awk '$4 ~ /\.sh$/ {print $1, $4}')
+  echo "ok: scripts/*.sh carry the executable bit in the git index"
+}
+
 assert_publish_dependencies
 assert_windows_packaging_wiring
 assert_macos_packaging_wiring
 assert_no_glue_wiring
 assert_ci_build_targets
+assert_script_exec_bits
 
 rm -rf "$assets" "$gh_bin"
 rm -f "$calls" "$output"
