@@ -66,8 +66,6 @@ bin\emu_hw_vdf_client.exe
 bin\emu_hw_test.exe
 bin\LibFT4222-64.dll
 bin\FTD2XX.dll
-bin\mpir.dll
-bin\<MPIR CPU variants>
 bin\<VC++ 2015-2022 runtime DLLs>
 driver\ftdibus.inf
 driver\ftdibus.cat
@@ -76,7 +74,7 @@ driver\ftdiport.cat
 driver\amd64\...
 driver\i386\...
 driver\SOURCE.txt
-LICENSE.txt
+licenses\LICENSE
 ```
 
 The setup exe embeds the `bin\` tree as staged (unsigned). It does not download

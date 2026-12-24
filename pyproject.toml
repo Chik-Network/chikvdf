@@ -12,23 +12,28 @@ test-command = "mv {project}/chikvdf {project}/DO_NOT_IMPORT && pytest -v {proje
 skip = "cp31?t-* *-manylinux_i686 *-win32 *-musllinux_*"
 
 [tool.cibuildwheel.linux]
-environment = "BUILD_VDF_CLIENT=N"
+environment = "BUILD_VDF_CLIENT=N CHIKVDF_GMP_PREFIX=/opt/chikvdf-gmp"
+# A directory on the host that CI caches. cibuildwheel mounts the host at /host.
+environment-pass = ["CHIKVDF_GMP_CACHE"]
 build-verbosity = 0
 before-all = """
-yum -y install epel-release \
-&& echo "epel-release installed" \
-&& yum -y install boost-devel lzip \
-&& echo "boost-devel and lzip installed" \
-&& curl -L https://download.chiknetwork.com/vdf/gmp-6.3.0.tar.lz -o gmp-6.3.0.tar.lz \
-&& echo "be5c908a7a836c3a9bd9d62aa58563c5e9e7fef94c43a7f42dbc35bb6d02733c  gmp-6.3.0.tar.lz" | sha256sum -c - \
-&& tar x --lzip -f gmp-6.3.0.tar.lz \
-&& rm gmp-6.3.0.tar.lz \
-&& cd gmp-6.3.0 \
-&& patch < ../src/lib/gmp-6.3.0.diff  \
-&& ./configure --enable-fat --enable-cxx \
-&& make && make install && cd .. && rm -rf gmp-6.3.0 \
-&& cmake --version \
-&& uname -a \
+set -eu
+yum -y install epel-release
+yum -y install boost-devel lzip m4
+if [ -z "${CHIKVDF_GMP_CACHE:-}" ]; then
+  {project}/scripts/build-fat-gmp.sh "$CHIKVDF_GMP_PREFIX"
+else
+  cache="/host$CHIKVDF_GMP_CACHE"
+  if [ -e "$cache/share/chikvdf-gmp-build-info.txt" ]; then
+    echo "Using the cached GMP"
+  else
+    {project}/scripts/build-fat-gmp.sh "$cache"
+  fi
+  cp -r "$cache" "$CHIKVDF_GMP_PREFIX"
+fi
+cat "$CHIKVDF_GMP_PREFIX/share/chikvdf-gmp-build-info.txt"
+cmake --version
+uname -a
 """
 before-build = "python -m pip install --upgrade pip"
 
@@ -36,6 +41,12 @@ before-build = "python -m pip install --upgrade pip"
 build-verbosity = 0
 before-all = """
 set -euo pipefail
+
+if [ -n "${MACOS_INTEL_DEPS_PREFIX:-}" ]; then
+  echo "Using preinstalled macOS Intel dependencies at $MACOS_INTEL_DEPS_PREFIX"
+  exit 0
+fi
+
 export HOMEBREW_NO_AUTO_UPDATE=1
 
 brew_install_if_missing() {
@@ -66,8 +77,8 @@ environment = {MACOSX_DEPLOYMENT_TARGET="15", SYSTEM_VERSION_COMPAT=0, BUILD_VDF
 
 [tool.cibuildwheel.windows]
 build-verbosity = 0
-before-all = "bash scripts/get-mpir-gc-x64.sh"
 environment = {BUILD_VDF_CLIENT="N"}
+before-all = "if not defined CHIKVDF_GMP_PREFIX (echo Set CHIKVDF_GMP_PREFIX to a GMP built with scripts/build-fat-gmp.sh & exit 1)"
 before-build = "pip install delvewheel"
 test-command = """
 mv {project}/chikvdf {project}/DO_NOT_IMPORT && \
@@ -75,9 +86,4 @@ pytest -v {project}/tests && \
 python {project}/tools/vdf_bench.py discr 50 && \
 python {project}/tools/vdf_bench.py prove 100000
 """
-repair-wheel-command = """
-delvewheel repair -v -w {dest_dir} {wheel} \
---no-mangle-all \
---add-path mpir_gc_x64 \
---add-dll mpir.dll;mpir_gc.dll;mpir_broadwell.dll;mpir_broadwell_avx.dll;mpir_bulldozer.dll;mpir_haswell.dll;mpir_piledriver.dll;mpir_sandybridge.dll;mpir_skylake_avx.dll \
-"""
+repair-wheel-command = "delvewheel repair -v -w {dest_dir} {wheel} --no-mangle-all"

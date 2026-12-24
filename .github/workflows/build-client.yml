@@ -48,6 +48,11 @@ jobs:
             config: ASAN=1
           - os: windows-latest
             config: TSAN=1
+          # Sanitizers are covered on Ubuntu and macOS ARM64; skip Intel macOS.
+          - os: macos-15-intel
+            config: ASAN=1
+          - os: macos-15-intel
+            config: TSAN=1
 
     steps:
       - name: Checkout code
@@ -83,51 +88,19 @@ jobs:
       # packaging cannot fail on missing credentials. The staged binaries are
       # still re-signed ad-hoc inside scripts/package-macos-bundle.sh, which
       # arm64 requires after install_name_tool rewrites the Mach-O files.
-      - name: Install macOS deps (build + runtime)
-        if: startsWith(matrix.os, 'macos')
+      - name: Install macOS Intel dependencies
+        if: startsWith(matrix.os, 'macos') && runner.arch == 'X64'
+        uses: ./.github/actions/install-macos-intel-deps
+
+      - name: Install macOS deps (Homebrew, ARM)
+        if: startsWith(matrix.os, 'macos') && runner.arch != 'X64'
+        shell: bash
         run: |
           brew ls --versions cmake >/dev/null 2>&1 || brew install cmake
           # Keep gmp installed for CI builds/tests; Homebrew formulas must also
           # declare gmp as a runtime dependency for end-user installs.
           brew ls --versions gmp >/dev/null 2>&1 || brew install gmp
           brew ls --versions boost >/dev/null 2>&1 || brew install boost
-          echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix gmp)/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
-
-      # The arm64 release bundle ships GMP built from source with
-      # HGCD2_DIV2_METHOD=1 instead of the Homebrew bottle; see the script.
-      # Homebrew GMP stays installed for the other macOS jobs and for CMake.
-      - name: Build release GMP (macOS arm64)
-        if: env.RELEASE_GMP == '1'
-        run: |
-          scripts/build-macos-gmp.sh "$RUNNER_TEMP/chikvdf-gmp"
-          echo "GMP_PREFIX=$RUNNER_TEMP/chikvdf-gmp" >> "$GITHUB_ENV"
-
-      # Runtime workaround for TSAN-instrumented binaries on Ubuntu runners.
-      # Apply before build because make TSAN=1 runs ./compile_asm during build.
-      # See: https://github.com/google/sanitizers/issues/1716
-      - name: Adjust mmap_rnd_bits before Ubuntu TSAN build/test execution
-        if: startsWith(matrix.os, 'ubuntu') && matrix.config == 'TSAN=1'
-        run: |
-          sudo sysctl vm.mmap_rnd_bits=28
-
-      - name: Build on Ubuntu
-        if: startsWith(matrix.os, 'ubuntu')
-        run: |
-          # Keep mmap_rnd_bits workaround step above this build for TSAN=1:
-          # make TSAN=1 executes thread-sanitized ./compile_asm during build.
-          sudo apt-get update -y -o Acquire::Retries=3
-          sudo apt-get install -y build-essential cmake libgmp-dev libboost-python-dev libpython3-dev libboost-system-dev
-          ./scripts/get-libft4222.sh install
-          cd src
-          if [ -n "$RELEASE_TAG" ]; then
-            make ${{ matrix.config }} CHIKVDF_VERSION="$RELEASE_TAG" -f Makefile.vdf-client vdf_client vdf_bench 1weso_test 2weso_test prover_test hw_proof_wait_test ftdi_identity_test hw_initialization_test emu_hw_test hw_test emu_hw_vdf_client hw_vdf_client
-          else
-            make ${{ matrix.config }} -f Makefile.vdf-client vdf_client vdf_bench 1weso_test 2weso_test prover_test hw_proof_wait_test ftdi_identity_test hw_initialization_test emu_hw_test hw_test emu_hw_vdf_client hw_vdf_client
-          fi
-
-      - name: Build on macOS
-        if: startsWith(matrix.os, 'macos')
-        run: |
           BOOST_VERSION="$(brew list --versions boost | awk '{print $2}')"
           BOOST_INCLUDE=""
           for cand in \
@@ -146,12 +119,60 @@ jobs:
             brew info boost || true
             exit 1
           fi
+          {
+            echo "BOOST_INCLUDE=$BOOST_INCLUDE"
+            echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix gmp)/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
+          } >> "$GITHUB_ENV"
+
+      # The arm64 release bundle ships GMP built from source with
+      # HGCD2_DIV2_METHOD=1 instead of the Homebrew bottle; see the script.
+      # Homebrew GMP stays installed for the other macOS jobs.
+      - name: Set up release GMP (macOS arm64)
+        if: env.RELEASE_GMP == '1'
+        uses: ./.github/actions/setup-fat-gmp
+
+      - name: Set up GMP on Linux
+        if: startsWith(matrix.os, 'ubuntu')
+        uses: ./.github/actions/setup-fat-gmp
+
+      # Runtime workaround for TSAN-instrumented binaries on Ubuntu runners.
+      # Apply before build because make TSAN=1 runs ./compile_asm during build.
+      # See: https://github.com/google/sanitizers/issues/1716
+      - name: Adjust mmap_rnd_bits before Ubuntu TSAN build/test execution
+        if: startsWith(matrix.os, 'ubuntu') && matrix.config == 'TSAN=1'
+        run: |
+          sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Install Ubuntu build dependencies
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo apt-get update -y -o Acquire::Retries=3
+          sudo apt-get install -y build-essential cmake libboost-python-dev libpython3-dev libboost-system-dev
+          # target-x86-64-baseline.sh sets CFLAGS/CXXFLAGS for the rest of the job.
+          ./scripts/target-x86-64-baseline.sh
+
+      - name: Build on Ubuntu
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          # Keep mmap_rnd_bits workaround step above this build for TSAN=1:
+          # make TSAN=1 executes thread-sanitized ./compile_asm during build.
           ./scripts/get-libft4222.sh install
           cd src
           if [ -n "$RELEASE_TAG" ]; then
-            make ${{ matrix.config }} CHIKVDF_VERSION="$RELEASE_TAG" GMP_PREFIX="${GMP_PREFIX:-}" CPPFLAGS="-I${BOOST_INCLUDE} ${CPPFLAGS:-}" -f Makefile.vdf-client vdf_client vdf_bench 1weso_test 2weso_test prover_test hw_proof_wait_test ftdi_identity_test hw_initialization_test emu_hw_test hw_test emu_hw_vdf_client hw_vdf_client
+            make ${{ matrix.config }} CHIKVDF_VERSION="$RELEASE_TAG" -f Makefile.vdf-client vdf_client vdf_bench 1weso_test 2weso_test prover_test hw_proof_wait_test ftdi_identity_test hw_initialization_test emu_hw_test hw_test emu_hw_vdf_client hw_vdf_client
           else
-            make ${{ matrix.config }} GMP_PREFIX="${GMP_PREFIX:-}" CPPFLAGS="-I${BOOST_INCLUDE} ${CPPFLAGS:-}" -f Makefile.vdf-client vdf_client vdf_bench 1weso_test 2weso_test prover_test hw_proof_wait_test ftdi_identity_test hw_initialization_test emu_hw_test hw_test emu_hw_vdf_client hw_vdf_client
+            make ${{ matrix.config }} -f Makefile.vdf-client vdf_client vdf_bench 1weso_test 2weso_test prover_test hw_proof_wait_test ftdi_identity_test hw_initialization_test emu_hw_test hw_test emu_hw_vdf_client hw_vdf_client
+          fi
+
+      - name: Build on macOS
+        if: startsWith(matrix.os, 'macos')
+        run: |
+          ./scripts/get-libft4222.sh install
+          cd src
+          if [ -n "$RELEASE_TAG" ]; then
+            make ${{ matrix.config }} CHIKVDF_VERSION="$RELEASE_TAG" CPPFLAGS="${BOOST_INCLUDE:+-I$BOOST_INCLUDE} ${CPPFLAGS:-}" -f Makefile.vdf-client vdf_client vdf_bench 1weso_test 2weso_test prover_test hw_proof_wait_test ftdi_identity_test hw_initialization_test emu_hw_test hw_test emu_hw_vdf_client hw_vdf_client
+          else
+            make ${{ matrix.config }} CPPFLAGS="${BOOST_INCLUDE:+-I$BOOST_INCLUDE} ${CPPFLAGS:-}" -f Makefile.vdf-client vdf_client vdf_bench 1weso_test 2weso_test prover_test hw_proof_wait_test ftdi_identity_test hw_initialization_test emu_hw_test hw_test emu_hw_vdf_client hw_vdf_client
           fi
 
       - name: Cache Boost on Windows
@@ -162,24 +183,9 @@ jobs:
           path: C:\local\boost_*
           key: windows-boost-msvc-14.3-v1
 
-      - name: Read mpir pin
+      - name: Set up GMP on Windows
         if: matrix.os == 'windows-latest'
-        id: mpir-pin
-        shell: bash
-        run: echo "sha=$(tr -d '[:space:]' < scripts/mpir_gc_x64.commit)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache mpir checkout on Windows
-        if: matrix.os == 'windows-latest'
-        id: cache-mpir
-        uses: actions/cache@v6.1.0
-        with:
-          path: mpir_gc_x64
-          key: windows-mpir-gc-x64-${{ steps.mpir-pin.outputs.sha }}
-
-      - name: Checkout mpir for Windows
-        if: matrix.os == 'windows-latest' && steps.cache-mpir.outputs.cache-hit != 'true'
-        shell: bash
-        run: bash scripts/get-mpir-gc-x64.sh
+        uses: ./.github/actions/setup-fat-gmp
 
       - name: Install LLVM 22, Ninja and Boost on Windows
         if: matrix.os == 'windows-latest'
@@ -295,6 +301,19 @@ jobs:
           cmake --build build-regression --target regression_unit_tests regression_io_tests
           ctest --test-dir build-regression --output-on-failure -R '^regression\.'
 
+      - name: Run TSAN regression tests (Ubuntu)
+        if: startsWith(matrix.os, 'ubuntu') && matrix.config == 'TSAN=1'
+        run: |
+          cmake -S src -B build-regression-tsan \
+            -DCMAKE_C_FLAGS="-fsanitize=thread -g" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
+            -DBUILD_PYTHON=OFF -DBUILD_CHIKVDFC=OFF -DBUILD_VDF_CLIENT=OFF \
+            -DBUILD_VDF_BENCH=OFF -DBUILD_VDF_TESTS=ON -DBUILD_HW_TOOLS=OFF \
+            -DENABLE_GNU_ASM=ON
+          cmake --build build-regression-tsan --target regression_unit_tests
+          ./build-regression-tsan/regression_unit_tests --gtest_filter='ProverManagerCheckpoint*:FastStorageRegressionTest.*'
+
       - name: Run vdf tests (optimized smoke)
         if: matrix.config == 'optimized=1' && matrix.os != 'windows-latest' && !startsWith(matrix.os, 'ubuntu')
         run: |
@@ -344,7 +363,7 @@ jobs:
           cd build
           # Keep native stderr as log output; emu binaries log diagnostics there.
           $PSNativeCommandUseErrorActionPreference = $false
-          $env:PATH = "$PWD;$PWD\..\src\hw\libft4222;$PWD\..\mpir_gc_x64;$env:PATH"
+          $env:PATH = "$PWD;$PWD\..\src\hw\libft4222;$env:PATH"
           # CI runners do not have FT4222 hardware attached; only validate binaries exist.
           if (-not (Test-Path ".\hw_test.exe")) { throw "hw_test.exe is missing" }
           if (-not (Test-Path ".\hw_vdf_client.exe")) { throw "hw_vdf_client.exe is missing" }
@@ -367,7 +386,7 @@ jobs:
         shell: pwsh
         run: |
           cd build
-          $env:PATH = "$PWD;$PWD\..\src\hw\libft4222;$PWD\..\mpir_gc_x64;$env:PATH"
+          $env:PATH = "$PWD;$PWD\..\src\hw\libft4222;$env:PATH"
           ctest -C Release --output-on-failure -R '^regression\.'
 
       - name: Run vdf tests (Windows, optimized smoke)
@@ -375,7 +394,7 @@ jobs:
         shell: pwsh
         run: |
           cd build
-          $env:PATH = "$PWD;$PWD\..\src\hw\libft4222;$PWD\..\mpir_gc_x64;$env:PATH"
+          $env:PATH = "$PWD;$PWD\..\src\hw\libft4222;$env:PATH"
           Write-Host "Running 1weso_test (fast smoke)"
           .\1weso_test.exe 1000
           if ($LASTEXITCODE -ne 0) { throw "1weso_test failed with exit code $LASTEXITCODE" }
@@ -388,7 +407,7 @@ jobs:
         shell: pwsh
         run: |
           cd build
-          $env:PATH = "$PWD;$PWD\..\src\hw\libft4222;$PWD\..\mpir_gc_x64;$env:PATH"
+          $env:PATH = "$PWD;$PWD\..\src\hw\libft4222;$env:PATH"
           Write-Host "Running prover_test"
           $env:CHIKVDF_PROVER_TEST_FAST = "1"
           .\prover_test.exe
@@ -399,7 +418,7 @@ jobs:
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            export PATH="$PWD/build:$PWD/src/hw/libft4222:$PWD/mpir_gc_x64:$PATH"
+            export PATH="$PWD/build:$PWD/src/hw/libft4222:$PATH"
             cd build
           else
             cd src
@@ -497,8 +516,8 @@ jobs:
             src/hw/libft4222/*.dylib
 
       # package-windows downloads this into the workspace root and expects the
-      # build/, src/hw/libft4222/ (including the staged FTDI driver), and
-      # mpir_gc_x64/ paths to be preserved.
+      # build/ and src/hw/libft4222/ (including the staged FTDI driver) paths
+      # to be preserved.
       - name: Upload binaries artifact (Windows)
         if: matrix.os == 'windows-latest' && matrix.config == 'optimized=1'
         uses: actions/upload-artifact@v7
@@ -517,7 +536,6 @@ jobs:
             src/hw/libft4222/*.dll
             src/hw/libft4222/*.lib
             src/hw/libft4222/driver/**
-            mpir_gc_x64/*.dll
 
       - name: Assemble Ubuntu .deb (same runner as build)
         if: startsWith(matrix.os, 'ubuntu') && matrix.config == 'optimized=1'
@@ -531,8 +549,6 @@ jobs:
           mkdir -p "dist/$CLI_DEB_BASE/usr/lib"
           mkdir -p "dist/$CLI_DEB_BASE/DEBIAN"
           mkdir -p "dist/$CLI_DEB_BASE/etc/udev/rules.d"
-          j2 -o "dist/$CLI_DEB_BASE/DEBIAN/control" assets/deb/control.j2
-
           cp src/vdf_client dist/$CLI_DEB_BASE/usr/bin/
           cp src/vdf_bench dist/$CLI_DEB_BASE/usr/bin/
           cp src/emu_hw_test dist/$CLI_DEB_BASE/usr/bin/
@@ -541,6 +557,20 @@ jobs:
           cp src/emu_hw_vdf_client dist/$CLI_DEB_BASE/usr/bin/
           cp "src/hw/libft4222/$LIBFT4222_DIR/libft4222.so" dist/$CLI_DEB_BASE/usr/lib/
           echo 'SUBSYSTEM=="usb", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="601c", MODE="0666"' > dist/$CLI_DEB_BASE/etc/udev/rules.d/99-chikvdf.rules
+          if [ "$PLATFORM" = amd64 ]; then
+            scripts/check-x86-64-baseline.sh "dist/$CLI_DEB_BASE"/usr/bin/*
+          fi
+          for binary in "dist/$CLI_DEB_BASE"/usr/bin/*; do
+            if ldd "$binary" | grep libgmp; then
+              echo "$binary is linked to a shared libgmp, not to $CHIKVDF_GMP_PREFIX" >&2
+              exit 1
+            fi
+          done
+          mkdir -p "dist/$CLI_DEB_BASE/usr/share/doc/chikvdf/licenses"
+          cp -r LICENSE licenses/. "dist/$CLI_DEB_BASE/usr/share/doc/chikvdf/licenses/"
+          DEPENDS=$(scripts/deb-depends.sh "dist/$CLI_DEB_BASE")
+          export DEPENDS
+          j2 -o "dist/$CLI_DEB_BASE/DEBIAN/control" assets/deb/control.j2
           dpkg-deb --build --root-owner-group "dist/$CLI_DEB_BASE"
 
       - name: Upload Ubuntu installer
@@ -590,7 +620,6 @@ jobs:
             'build/hw_test.exe',
             'build/emu_hw_vdf_client.exe',
             'build/hw_vdf_client.exe',
-            'mpir_gc_x64/mpir.dll',
             'src/hw/libft4222',
             'src/hw/libft4222/driver/ftdibus.inf',
             'src/hw/libft4222/driver/ftdibus.cat',

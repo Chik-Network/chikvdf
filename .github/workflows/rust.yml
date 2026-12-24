@@ -69,6 +69,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
 
+      - name: Set up GMP
+        uses: ./.github/actions/setup-fat-gmp
+
       - name: Cache cargo registry + build artifacts
         uses: actions/cache@v6.1.0
         with:
@@ -165,12 +168,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Install macOS Intel dependencies
+        if: matrix.os.name == 'macOS' && matrix.arch.matrix == 'intel'
+        uses: ./.github/actions/install-macos-intel-deps
+
       - name: Setup library path on MacOS
-        if: matrix.os.name == 'macOS'
+        if: matrix.os.name == 'macOS' && matrix.arch.matrix != 'intel'
         run: echo "LIBRARY_PATH=$(brew --prefix)/lib:$LIBRARY_PATH" >> $GITHUB_ENV
 
-      - name: Install CMake on MacOS
-        if: matrix.os.name == 'macOS'
+      - name: Install CMake on MacOS (Homebrew)
+        if: matrix.os.name == 'macOS' && matrix.arch.matrix != 'intel'
         run: |
           brew ls --versions cmake >/dev/null 2>&1 || brew install cmake
           CMAKE_BIN="$(brew --prefix cmake)/bin"
@@ -200,41 +207,10 @@ jobs:
           # Keep the SDK and CRT toolset consistent with the client build.
           toolset: '14.44'
 
-      - name: Cache MinGW GMP on Windows
-        if: matrix.os.name == 'Windows'
-        id: gmp-cache
-        uses: actions/cache@v6.1.0
-        with:
-          path: ${{ runner.temp }}/chikvdf-gmp
-          key: ${{ runner.os }}-${{ runner.arch }}-mingw-gmp-${{ hashFiles('scripts/build-windows-mingw-gmp.sh', 'scripts/gmp-6.3.0-fat-isa.patch') }}
-
-      - name: Set up MSYS2 on Windows
-        if: matrix.os.name == 'Windows' && steps.gmp-cache.outputs.cache-hit != 'true'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          release: false
-          update: true
-          install: >-
-            msys/m4
-            msys/lzip
-            msys/patch
-            base-devel
-            mingw-w64-x86_64-toolchain
-
-      - name: Build MinGW GMP on Windows
-        if: matrix.os.name == 'Windows' && steps.gmp-cache.outputs.cache-hit != 'true'
-        shell: msys2 {0}
-        run: bash scripts/build-windows-mingw-gmp.sh "$RUNNER_TEMP/chikvdf-gmp"
-
-      - name: Configure MinGW GMP on Windows
-        if: matrix.os.name == 'Windows'
-        shell: pwsh
-        run: |
-          $prefix = Join-Path $env:RUNNER_TEMP 'chikvdf-gmp'
-          "CHIKVDF_GMP_PREFIX=$prefix" >> $env:GITHUB_ENV
-          "MINGW_LIBMINGWEX=$prefix/lib/libmingwex.a" >> $env:GITHUB_ENV
-          "MINGW_LIBGCC=$prefix/lib/libgcc.a" >> $env:GITHUB_ENV
+      - name: Set up GMP on Windows and Linux
+        id: gmp
+        if: matrix.os.name != 'macOS'
+        uses: ./.github/actions/setup-fat-gmp
 
       - name: Install libclang-dev on Linux
         if: matrix.os.name == 'Ubuntu'
@@ -275,7 +251,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: rust-crate-windows-gmp
-          path: ${{ runner.temp }}/chikvdf-gmp
+          path: ${{ steps.gmp.outputs.prefix }}
           if-no-files-found: error
 
   build_crate:
@@ -293,6 +269,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      # This job links the system GMP, as a user of the published crate does.
       - name: Build Rust crate
         run: cargo build --release -p chikvdf
 
@@ -309,16 +286,22 @@ jobs:
           name: rust-crate-windows-gmp
           path: rust_bindings/gmp-win64
 
+      - name: Add the license texts of the bundled GMP
+        run: cp -r licenses rust_bindings/gmp-win64/ && cp LICENSE rust_bindings/gmp-win64/licenses/
+
       - name: Publish to crates.io (dry run)
         # We use `--allow-dirty` because the `cpp` folder is copied into the working directory.
         # This is necessary because the `cpp` folder is not part of the crate otherwise.
-        run: cargo publish --dry-run -p chikvdf --allow-dirty
+        run: |
+          cargo publish --dry-run -p chikvdf --allow-dirty
+          cargo package -p chikvdf --allow-dirty --no-verify
 
       - name: Upload crate artifacts
         uses: actions/upload-artifact@v7
         with:
           name: crate
-          path: ./target/package/*-*.crate
+          path: target/package/*.crate
+          if-no-files-found: error
 
       - name: Set Env
         uses: Chik-Network/actions/setjobenv@main

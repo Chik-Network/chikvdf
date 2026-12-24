@@ -119,6 +119,8 @@ mkdir -p "$bin_dir" "$libexec_dir"
 for tool in "${MACOS_BUNDLE_TOOLS[@]}"; do
   cp "src/$tool" "$bin_dir/"
 done
+mkdir -p "$libexec_dir/licenses"
+cp -R LICENSE licenses/. "$libexec_dir/licenses/"
 
 # FTDI and GMP share one libexec directory. The staging script rewrites
 # install names and the executable rpath in one install_name_tool pass, before
@@ -168,8 +170,9 @@ for target in "${sign_targets[@]}"; do
 done
 
 (cd dist/macos && ditto -c -k --keepParent "$base_name" "$asset_name")
-# Launch the zip that will be published. A binary that still carries a Homebrew
-# absolute path fails library validation only on a user's machine, never here.
+# Launch the zip that will be published. Notarization does not run it, and a
+# binary with a dependency-prefix absolute path fails library validation
+# only on a user's machine.
 scripts/verify-macos-bundle.sh "dist/macos/${asset_name}"
 
 # Build the installer package from the same staged tree the zip was verified

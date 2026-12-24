@@ -303,7 +303,8 @@ PY
 prepare_verify_tree() {
   new_workspace
   BUNDLE="$WORK/chikvdf-test"
-  mkdir -p "$BUNDLE/bin" "$BUNDLE/libexec/chikvdf"
+  mkdir -p "$BUNDLE/bin" "$BUNDLE/libexec/chikvdf/licenses/gmp"
+  touch "$BUNDLE/libexec/chikvdf/licenses/LICENSE" "$BUNDLE/libexec/chikvdf/licenses/gmp/COPYING.LESSERv3"
   for tool in "${MACOS_BUNDLE_TOOLS[@]}"; do
     cat > "$BUNDLE/bin/$tool" <<EOF
 #!/bin/bash
@@ -373,6 +374,18 @@ test_verify_rejects_homebrew_and_usr_local() {
   write_otool loads vdf_client "$(printf '%s\n\t/usr/local/opt/gmp/lib/libgmp.10.dylib\n\t@rpath/libgmpxx.4.dylib' "vdf_client:")"
   make_zip "$BUNDLE" "$WORK/usr-local.zip"
   expect_fail "otool /usr/local fails verification" "$VERIFY" "$WORK/usr-local.zip"
+
+  # vdf_bench, not vdf_client: vdf_client also has a dedicated @rpath GMP check
+  # that would mask a broken portability check.
+  prepare_verify_tree
+  write_otool loads vdf_bench "$(printf 'bin:\n\t/opt/macos-x86_64-deps/lib/libgmp.10.dylib\n\t@rpath/libgmpxx.4.dylib')"
+  make_zip "$BUNDLE" "$WORK/absolute-load.zip"
+  expect_fail "absolute load path fails verification" "$VERIFY" "$WORK/absolute-load.zip"
+
+  prepare_verify_tree
+  write_otool rpaths vdf_bench "$(bundle_rpath_fixture; printf '          cmd LC_RPATH\n         path /opt/macos-x86_64-deps/lib (offset 12)\n')"
+  make_zip "$BUNDLE" "$WORK/absolute-rpath.zip"
+  expect_fail "absolute rpath fails verification" "$VERIFY" "$WORK/absolute-rpath.zip"
   rm -rf "$WORK"
 }
 

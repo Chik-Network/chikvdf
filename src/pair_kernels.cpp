@@ -1,7 +1,5 @@
 #include "pair_kernels.h"
 
-#if defined(CHIKVDF_PAIR_KERNELS)
-
 #include "xgcd_lehmer_step.h"
 #include "xgcd_partial.h"
 
@@ -36,8 +34,7 @@ void normalize(FixedInt* x)
         x->neg = 0;
 }
 
-// Limb access through the mpz fields, which GMP and MPIR share (MPIR lacks
-// GMP 6's mpz_limbs_* functions).
+// Limb access through the mpz fields.
 void from_mpz(FixedInt* x, mpz_srcptr z)
 {
     // Callers pass operands within kMaxInputLimbs and Euclid values derived
@@ -337,44 +334,103 @@ void mpz_gcdinv_settle(mpz_ptr g, mpz_ptr v, mpz_srcptr b, mpz_srcptr a)
     mpz_clear(bound);
 }
 
+namespace {
+
+bool gcdinv_in_contract(mpz_srcptr b, mpz_srcptr a)
+{
+    return mpz_sgn(a) > 0 && mpz_sgn(b) >= 0;
+}
+
+struct GcdinvLane {
+    mpz_t r2, r1, co1;
+
+    GcdinvLane()
+    {
+        mpz_inits(r2, r1, co1, NULL);
+    }
+
+    ~GcdinvLane()
+    {
+        mpz_clears(r2, r1, co1, NULL);
+    }
+
+    GcdinvLane(const GcdinvLane&) = delete;
+    GcdinvLane& operator=(const GcdinvLane&) = delete;
+
+    // The Euclid sequence needs r1 < r2; b mod a keeps b's residue.
+    void prepare(mpz_srcptr b, mpz_srcptr a)
+    {
+        mpz_set(r2, a);
+        if (mpz_cmp(b, a) >= 0)
+            mpz_tdiv_r(r1, b, a);
+        else
+            mpz_set(r1, b);
+    }
+
+    void finish(mpz_ptr g, mpz_ptr v, mpz_srcptr b, mpz_srcptr a)
+    {
+        mpz_swap(g, r2);
+        mpz_neg(v, v);
+        mpz_gcdinv_settle(g, v, b, a);
+    }
+};
+
+struct GcdinvZero {
+    mpz_t z;
+
+    GcdinvZero()
+    {
+        mpz_init(z);
+    }
+
+    ~GcdinvZero()
+    {
+        mpz_clear(z);
+    }
+};
+
+mpz_srcptr gcdinv_zero()
+{
+    static thread_local GcdinvZero zero;
+    return zero.z;
+}
+
+}  // namespace
+
+void mpz_gcdinv_one(mpz_ptr g, mpz_ptr v, mpz_srcptr b, mpz_srcptr a)
+{
+    if (!gcdinv_in_contract(b, a)) {
+        mpz_gcdext(g, v, NULL, b, a);
+        return;
+    }
+    static thread_local GcdinvLane t;
+    t.prepare(b, a);
+    // The partial GCD with L = 0 runs Euclid to the end. Then r2 == g and
+    // r_i == -co_i * b (mod a) at every step, so the inverse is -co2.
+    mpz_xgcd_partial_fixed(v, t.co1, t.r2, t.r1, gcdinv_zero());
+    t.finish(g, v, b, a);
+}
+
 void mpz_gcdinv_pair(mpz_ptr ga, mpz_ptr va, mpz_srcptr ba, mpz_srcptr aa,
                      mpz_ptr gb, mpz_ptr vb, mpz_srcptr bb, mpz_srcptr ab)
 {
-    struct Scratch {
-        mpz_t r2[2], r1[2], co1[2], zero;
-        Scratch()
-        {
-            for (int k = 0; k < 2; ++k)
-                mpz_inits(r2[k], r1[k], co1[k], NULL);
-            mpz_init(zero);
-        }
-        ~Scratch()
-        {
-            for (int k = 0; k < 2; ++k)
-                mpz_clears(r2[k], r1[k], co1[k], NULL);
-            mpz_clear(zero);
-        }
-    };
-    static thread_local Scratch t;
+    if (!gcdinv_in_contract(ba, aa) || !gcdinv_in_contract(bb, ab)) {
+        mpz_gcdinv_one(ga, va, ba, aa);
+        mpz_gcdinv_one(gb, vb, bb, ab);
+        return;
+    }
+    static thread_local GcdinvLane t[2];
     const mpz_srcptr bs[2] = {ba, bb}, as[2] = {aa, ab};
     mpz_ptr gs[2] = {ga, gb}, vs[2] = {va, vb};
-    for (int k = 0; k < 2; ++k) {
-        mpz_set(t.r2[k], as[k]);
-        // The Euclid sequence needs r1 < r2; b mod a keeps b's residue.
-        if (mpz_cmp(bs[k], as[k]) >= 0)
-            mpz_tdiv_r(t.r1[k], bs[k], as[k]);
-        else
-            mpz_set(t.r1[k], bs[k]);
-    }
+    for (int k = 0; k < 2; ++k)
+        t[k].prepare(bs[k], as[k]);
     // The partial GCD with L = 0 runs Euclid to the end. Then r2 == g and
     // r_i == -co_i * b (mod a) at every step, so the inverse is -co2.
-    mpz_xgcd_partial_pair(va, t.co1[0], t.r2[0], t.r1[0], t.zero,
-                          vb, t.co1[1], t.r2[1], t.r1[1], t.zero);
-    for (int k = 0; k < 2; ++k) {
-        mpz_swap(gs[k], t.r2[k]);
-        mpz_neg(vs[k], vs[k]);
-        mpz_gcdinv_settle(gs[k], vs[k], bs[k], as[k]);
-    }
+    mpz_srcptr zero = gcdinv_zero();
+    mpz_xgcd_partial_pair(va, t[0].co1, t[0].r2, t[0].r1, zero,
+                          vb, t[1].co1, t[1].r2, t[1].r1, zero);
+    for (int k = 0; k < 2; ++k)
+        t[k].finish(gs[k], vs[k], bs[k], as[k]);
 }
 
 void qfb_nudupl_pair(qfb* rx, const qfb* fx, qfb* ry, const qfb* fy,
@@ -388,7 +444,7 @@ void qfb_nudupl_pair(qfb* rx, const qfb* fx, qfb* ry, const qfb* fy,
 
     for (int j = 0; j < 2; ++j)
         qfb_nudupl_prepare(*c[j], f[j]);
-    if (pair_full_gcd && mpz_sgn(cx.a1) > 0 && mpz_sgn(cy.a1) > 0) {
+    if (pair_full_gcd) {
         mpz_gcdinv_pair(cx.s, cx.v2, cx.b_abs, cx.a1, cy.s, cy.v2, cy.b_abs, cy.a1);
     } else {
         for (int j = 0; j < 2; ++j)
@@ -443,5 +499,3 @@ void qfb_nucomp_pair(qfb* rx, const qfb* fx, const qfb* gx, qfb* ry, const qfb* 
     for (int j = 0; j < 2; ++j)
         qfb_nucomp_finish(*c[j], r[j], right[j], D, partial[j]);
 }
-
-#endif // CHIKVDF_PAIR_KERNELS
